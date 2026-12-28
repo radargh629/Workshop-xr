@@ -1,9 +1,9 @@
 extends CharacterBody3D
 
-# Hand-driven locomotion with real kinematic hand colliders.
-# Each hand proxy is a CharacterBody3D sphere. It follows the tracked controller
-# until the sphere hits the world; the blocked part of that movement pushes the
-# player in the opposite direction.
+# Hand-driven locomotion with kinematic hand colliders.
+# When a hand touches the top of a surface, it plants at that world position.
+# Moving the tracked controller then moves the player around the planted hand,
+# rather than allowing the hand collider to slide sideways across the floor.
 
 @export var gravity: float = 9.81
 @export var maximum_speed: float = 10.5
@@ -11,6 +11,8 @@ extends CharacterBody3D
 @export var hand_collision_radius: float = 0.12
 @export var maximum_hand_push_speed: float = 12.0
 @export var hand_contact_epsilon: float = 0.003
+@export var ground_hand_release_distance: float = 0.20
+@export var ground_hand_normal_threshold: float = 0.65
 @export var air_drag: float = 0.985
 @export var ground_drag: float = 0.90
 
@@ -34,9 +36,8 @@ func _physics_process(delta: float) -> void:
     if delta <= 0.0:
         return
 
-    # Move the physical hands toward their tracked poses. If a hand is blocked
-    # by a wall, floor, tree, bar, or platform, the blocked movement pushes us
-    # in the opposite direction.
+    # Move the physical hands toward their tracked poses. A planted hand pushes
+    # the player in the opposite direction when its controller is moved.
     var left_push := _move_hand_toward_tracking(_left_hand_body, left_hand, delta)
     var right_push := _move_hand_toward_tracking(_right_hand_body, right_hand, delta)
 
@@ -62,8 +63,7 @@ func _physics_process(delta: float) -> void:
         velocity.x = hand_velocity.x
         velocity.z = hand_velocity.z
 
-        # Vertical hand movement is what lets the player push off the floor
-        # and climb. Horizontal contact leaves gravity in control of Y.
+        # Vertical hand movement lets the player push off the floor and climb.
         if absf(hand_velocity.y) > 0.04:
             velocity.y = hand_velocity.y
     else:
@@ -74,8 +74,7 @@ func _physics_process(delta: float) -> void:
         velocity.x *= drag_factor
         velocity.z *= drag_factor
 
-    # Apply gravity every airborne physics tick. Do not clamp the whole velocity
-    # vector: that would also limit falling speed and weaken the gravity effect.
+    # Apply gravity every airborne physics tick.
     if was_on_floor and velocity.y < 0.0:
         velocity.y = 0.0
     else:
@@ -125,6 +124,7 @@ func _create_hand_body(body_name: String, tracker: XRController3D, hand_color: C
     visual.material_override = material
     hand_body.add_child(visual)
 
+    hand_body.set_meta("ground_anchored", false)
     add_child(hand_body)
     hand_body.global_position = tracker.global_position
     return hand_body
@@ -134,21 +134,47 @@ func _move_hand_toward_tracking(hand_body: CharacterBody3D, tracker: XRControlle
         return Vector3.ZERO
 
     # Controllers can be created before the Quest runtime starts tracking them.
-    # Hide the collider while tracking is unavailable, then snap it to the first
-    # valid pose so startup/tracking recovery never launches the player.
+    # Clear any old anchor while tracking is unavailable.
     if not tracker.get_is_active() or not tracker.get_has_tracking_data():
         hand_body.visible = false
         hand_body.velocity = Vector3.ZERO
         hand_body.set_meta("tracking_ready", false)
+        hand_body.set_meta("ground_anchored", false)
         return Vector3.ZERO
 
     hand_body.visible = true
     if not bool(hand_body.get_meta("tracking_ready", false)):
         hand_body.global_position = tracker.global_position
         hand_body.set_meta("tracking_ready", true)
+        hand_body.set_meta("ground_anchored", false)
         return Vector3.ZERO
 
     var target_position := tracker.global_position
+
+    # A planted hand stays at its original world-space contact point. Since the
+    # hand collider is parented to the player, restore that world position after
+    # player movement each physics tick. The remaining controller offset becomes
+    # locomotion instead of making the hand skate across the surface.
+    if bool(hand_body.get_meta("ground_anchored", false)):
+        var anchor_position: Vector3 = hand_body.get_meta("ground_anchor_position", hand_body.global_position)
+        var anchor_normal: Vector3 = hand_body.get_meta("ground_anchor_normal", Vector3.UP)
+        hand_body.global_position = anchor_position
+
+        var offset_from_anchor := target_position - anchor_position
+        var distance_away_from_surface := offset_from_anchor.dot(anchor_normal)
+
+        # Lift the hand far enough away from the surface to release it.
+        if distance_away_from_surface <= ground_hand_release_distance:
+            # Moving away from the surface should not pull the player toward it.
+            # Pressing into it and moving sideways still pushes the player away.
+            var outward_motion := maxf(distance_away_from_surface, 0.0)
+            var blocked_motion := offset_from_anchor - anchor_normal * outward_motion
+            if blocked_motion.length() <= hand_contact_epsilon:
+                return Vector3.ZERO
+            return -blocked_motion
+
+        hand_body.set_meta("ground_anchored", false)
+
     var start_position := hand_body.global_position
     var requested_motion := target_position - start_position
 
@@ -156,24 +182,34 @@ func _move_hand_toward_tracking(hand_body: CharacterBody3D, tracker: XRControlle
         hand_body.velocity = Vector3.ZERO
         return Vector3.ZERO
 
-    # CharacterBody3D performs a swept collision while moving the sphere. The
-    # proxy slides along walls, but cannot tunnel through thin platforms/bars.
+    # Sweep the hand sphere toward the controller and inspect the contacts.
     hand_body.velocity = requested_motion / delta
     hand_body.move_and_slide()
     hand_body.velocity = Vector3.ZERO
+
+    # Plant only on upward-facing surfaces (the ground, platforms, and the tops
+    # of climbable objects). Vertical walls remain free to slide along.
+    for collision_index in range(hand_body.get_slide_collision_count()):
+        var collision := hand_body.get_slide_collision(collision_index)
+        var surface_normal := collision.get_normal()
+        if surface_normal.dot(Vector3.UP) >= ground_hand_normal_threshold:
+            hand_body.set_meta("ground_anchored", true)
+            hand_body.set_meta("ground_anchor_position", hand_body.global_position)
+            hand_body.set_meta("ground_anchor_normal", surface_normal.normalized())
+            break
 
     var blocked_motion := target_position - hand_body.global_position
     if blocked_motion.length() <= hand_contact_epsilon:
         return Vector3.ZERO
 
-    # Only the blocked part becomes locomotion; the hand itself remains visibly
-    # pressed against the surface until the controller moves away.
     return -blocked_motion
 
 func _respawn() -> void:
     global_position = Vector3(0.0, 0.0, 2.7)
     velocity = Vector3.ZERO
     if is_instance_valid(_left_hand_body):
+        _left_hand_body.set_meta("ground_anchored", false)
         _left_hand_body.global_position = left_hand.global_position
     if is_instance_valid(_right_hand_body):
+        _right_hand_body.set_meta("ground_anchored", false)
         _right_hand_body.global_position = right_hand.global_position
