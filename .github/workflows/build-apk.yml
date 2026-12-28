@@ -75,12 +75,8 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" \
             -keyalg RSA -keysize 2048 -validity 10000
 
-      - name: Install Android build template and scan project
-        shell: bash
-        run: |
-          chmod +x "$GODOT_BIN"
-          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --install-android-build-template --quit
-          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --quit
+      - name: Prepare Godot editor binary
+        run: chmod +x "$GODOT_BIN"
 
       - name: Export Quest APK
         shell: bash
