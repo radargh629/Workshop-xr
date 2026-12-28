@@ -232,25 +232,14 @@ func _create_player() -> void:
     camera.far = 120.0
     origin.add_child(camera)
 
-    _create_hand(origin, "LeftHand", "left_hand", Color(0.12, 0.85, 1.0), Color(0.05, 0.42, 0.65))
-    _create_hand(origin, "RightHand", "right_hand", Color(1.0, 0.55, 0.15), Color(0.65, 0.22, 0.04))
+    _create_hand(origin, "LeftHand", "left_hand")
+    _create_hand(origin, "RightHand", "right_hand")
 
     add_child(player)
 
-func _create_hand(origin: XROrigin3D, node_name: String, tracker_name: String, hand_color: Color, glow_color: Color) -> void:
+func _create_hand(origin: XROrigin3D, node_name: String, tracker_name: String) -> void:
     var hand := XRController3D.new()
     hand.name = node_name
     hand.tracker = StringName(tracker_name)
     hand.pose = &"grip"
     origin.add_child(hand)
-
-    var hand_visual := MeshInstance3D.new()
-    hand_visual.name = "HandVisual"
-    var sphere := SphereMesh.new()
-    sphere.radius = 0.105
-    sphere.height = 0.21
-    sphere.radial_segments = 16
-    sphere.rings = 8
-    hand_visual.mesh = sphere
-    hand_visual.material_override = _material(hand_color, 0.32, 0.05, glow_color)
-    hand.add_child(hand_visual)
