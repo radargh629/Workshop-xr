@@ -1,78 +1,164 @@
 extends CharacterBody3D
 
-# Gorilla Tag-inspired locomotion: when a tracked hand touches the level,
-# the player is moved in the opposite direction to the hand's movement.
+# Hand-driven locomotion with real kinematic hand colliders.
+# Each hand proxy is a CharacterBody3D sphere. It follows the tracked controller
+# until the sphere hits the world; the blocked part of that movement pushes the
+# player in the opposite direction.
 
-@export var gravity: float = 9.8
-@export var maximum_speed: float = 13.0
-@export var hand_collision_radius: float = 0.14
+@export var gravity: float = 9.81
+@export var maximum_speed: float = 10.5
+@export var terminal_velocity: float = 24.0
+@export var hand_collision_radius: float = 0.12
+@export var maximum_hand_push_speed: float = 12.0
+@export var hand_contact_epsilon: float = 0.003
+@export var air_drag: float = 0.985
+@export var ground_drag: float = 0.90
 
 @onready var left_hand: XRController3D = $XROrigin3D/LeftHand
 @onready var right_hand: XRController3D = $XROrigin3D/RightHand
 
-var _hand_probe: SphereShape3D
-var _left_previous_position: Vector3
-var _right_previous_position: Vector3
+var _left_hand_body: CharacterBody3D
+var _right_hand_body: CharacterBody3D
 
 func _ready() -> void:
-    _hand_probe = SphereShape3D.new()
-    _hand_probe.radius = hand_collision_radius
-    _left_previous_position = left_hand.global_position
-    _right_previous_position = right_hand.global_position
+    floor_snap_length = 0.22
+    floor_stop_on_slope = true
+    safe_margin = 0.005
+
+    # These collision bodies are children of the player so they follow the
+    # tracked XR origin when the player moves, but collide only with world layer 1.
+    _left_hand_body = _create_hand_body("LeftHandCollider", left_hand, Color(0.12, 0.85, 1.0), Color(0.05, 0.42, 0.65))
+    _right_hand_body = _create_hand_body("RightHandCollider", right_hand, Color(1.0, 0.55, 0.15), Color(0.65, 0.22, 0.04))
 
 func _physics_process(delta: float) -> void:
-    var push_total := Vector3.ZERO
-    var touching_hands := 0
+    if delta <= 0.0:
+        return
 
-    var left_position := left_hand.global_position
-    if _hand_touches_world(left_position):
-        push_total += _left_previous_position - left_position
-        touching_hands += 1
+    # Move the physical hands toward their tracked poses. If a hand is blocked
+    # by a wall, floor, tree, bar, or platform, the blocked movement pushes us
+    # in the opposite direction.
+    var left_push := _move_hand_toward_tracking(_left_hand_body, left_hand, delta)
+    var right_push := _move_hand_toward_tracking(_right_hand_body, right_hand, delta)
 
-    var right_position := right_hand.global_position
-    if _hand_touches_world(right_position):
-        push_total += _right_previous_position - right_position
-        touching_hands += 1
+    var push_count := 0
+    var push_displacement := Vector3.ZERO
 
-    if touching_hands > 0:
-        var hand_velocity := push_total / float(touching_hands) / maxf(delta, 0.0001)
+    if left_push.length() > hand_contact_epsilon:
+        push_displacement += left_push
+        push_count += 1
+
+    if right_push.length() > hand_contact_epsilon:
+        push_displacement += right_push
+        push_count += 1
+
+    var was_on_floor := is_on_floor()
+
+    if push_count > 0:
+        # Average two simultaneous hand contacts so two planted hands do not
+        # double the player's speed.
+        push_displacement /= float(push_count)
+        var hand_velocity := (push_displacement / delta).limit_length(maximum_hand_push_speed)
+
         velocity.x = hand_velocity.x
         velocity.z = hand_velocity.z
-        if absf(hand_velocity.y) > 0.035:
+
+        # Vertical hand movement is what lets the player push off the floor
+        # and climb. Horizontal contact leaves gravity in control of Y.
+        if absf(hand_velocity.y) > 0.04:
             velocity.y = hand_velocity.y
     else:
-        # Keep some momentum after releasing the wall, then gently slow down.
-        var drag := pow(0.992, delta * 90.0)
-        velocity.x *= drag
-        velocity.z *= drag
+        # Preserve some momentum after releasing a hand, with stronger friction
+        # on the ground than in the air.
+        var drag := ground_drag if was_on_floor else air_drag
+        var drag_factor := pow(drag, delta * 90.0)
+        velocity.x *= drag_factor
+        velocity.z *= drag_factor
 
-    if not is_on_floor():
-        velocity.y -= gravity * delta
-    elif velocity.y < 0.0:
-        velocity.y = -0.15
+    # Apply gravity every airborne physics tick. Do not clamp the whole velocity
+    # vector: that would also limit falling speed and weaken the gravity effect.
+    if was_on_floor and velocity.y < 0.0:
+        velocity.y = 0.0
+    else:
+        velocity.y = maxf(velocity.y - gravity * delta, -terminal_velocity)
 
-    velocity = velocity.limit_length(maximum_speed)
+    var horizontal := Vector2(velocity.x, velocity.z).limit_length(maximum_speed)
+    velocity.x = horizontal.x
+    velocity.z = horizontal.y
+
     move_and_slide()
-
-    # Store positions after moving the player so a planted hand stays planted.
-    _left_previous_position = left_hand.global_position
-    _right_previous_position = right_hand.global_position
 
     if global_position.y < -12.0:
         _respawn()
 
-func _hand_touches_world(world_position: Vector3) -> bool:
-    var query := PhysicsShapeQueryParameters3D.new()
-    query.shape = _hand_probe
-    query.transform = Transform3D(Basis.IDENTITY, world_position)
-    query.collision_mask = 1
-    query.collide_with_bodies = true
-    query.collide_with_areas = false
-    query.exclude = [get_rid()]
+func _create_hand_body(body_name: String, tracker: XRController3D, hand_color: Color, glow_color: Color) -> CharacterBody3D:
+    var hand_body := CharacterBody3D.new()
+    hand_body.name = body_name
+    hand_body.collision_layer = 4
+    hand_body.collision_mask = 1
+    hand_body.motion_mode = CharacterBody3D.MOTION_MODE_FLOATING
+    hand_body.safe_margin = 0.001
+    hand_body.max_slides = 6
 
-    var space := get_world_3d().direct_space_state
-    return not space.intersect_shape(query, 1).is_empty()
+    var collision := CollisionShape3D.new()
+    collision.name = "HandCollision"
+    var sphere_shape := SphereShape3D.new()
+    sphere_shape.radius = hand_collision_radius
+    collision.shape = sphere_shape
+    hand_body.add_child(collision)
+
+    var visual := MeshInstance3D.new()
+    visual.name = "HandVisual"
+    var sphere_mesh := SphereMesh.new()
+    sphere_mesh.radius = hand_collision_radius * 0.88
+    sphere_mesh.height = hand_collision_radius * 1.76
+    sphere_mesh.radial_segments = 16
+    sphere_mesh.rings = 8
+    visual.mesh = sphere_mesh
+
+    var material := StandardMaterial3D.new()
+    material.albedo_color = hand_color
+    material.roughness = 0.32
+    material.metallic = 0.05
+    material.emission_enabled = true
+    material.emission = glow_color
+    material.emission_energy_multiplier = 1.2
+    visual.material_override = material
+    hand_body.add_child(visual)
+
+    add_child(hand_body)
+    hand_body.global_position = tracker.global_position
+    return hand_body
+
+func _move_hand_toward_tracking(hand_body: CharacterBody3D, tracker: XRController3D, delta: float) -> Vector3:
+    if not is_instance_valid(hand_body) or not is_instance_valid(tracker):
+        return Vector3.ZERO
+
+    var target_position := tracker.global_position
+    var start_position := hand_body.global_position
+    var requested_motion := target_position - start_position
+
+    if requested_motion.length_squared() <= 0.0000001:
+        hand_body.velocity = Vector3.ZERO
+        return Vector3.ZERO
+
+    # CharacterBody3D performs a swept collision while moving the sphere. The
+    # proxy slides along walls, but cannot tunnel through thin platforms/bars.
+    hand_body.velocity = requested_motion / delta
+    hand_body.move_and_slide()
+    hand_body.velocity = Vector3.ZERO
+
+    var blocked_motion := target_position - hand_body.global_position
+    if blocked_motion.length() <= hand_contact_epsilon:
+        return Vector3.ZERO
+
+    # Only the blocked part becomes locomotion; the hand itself remains visibly
+    # pressed against the surface until the controller moves away.
+    return -blocked_motion
 
 func _respawn() -> void:
     global_position = Vector3(0.0, 0.0, 2.7)
     velocity = Vector3.ZERO
+    if is_instance_valid(_left_hand_body):
+        _left_hand_body.global_position = left_hand.global_position
+    if is_instance_valid(_right_hand_body):
+        _right_hand_body.global_position = right_hand.global_position
