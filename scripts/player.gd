@@ -15,6 +15,9 @@ extends CharacterBody3D
 @export var hand_tracking_offset: Vector3 = Vector3(0.0, 0.0, 0.05)
 @export var stick_force: float = 2.0
 @export var body_friction: float = 0.6
+@export var ground_snap_tolerance: float = 0.18
+@export var ground_probe_up: float = 0.16
+@export var ground_probe_down: float = 0.34
 @export var spawn_position: Vector3 = Vector3(0.0, 0.0, 5.2)
 @export var minimum_body_height: float = 0.95
 @export var maximum_body_height: float = 1.9
@@ -64,11 +67,11 @@ func _create_grounding_foot_hitbox() -> void:
 	# floor contact instead of relying only on the rounded bottom of the torso.
 	var foot_collision := CollisionShape3D.new()
 	foot_collision.name = "GroundingFootHitbox"
-	var foot_shape := CylinderShape3D.new()
-	foot_shape.radius = 0.22
-	foot_shape.height = 0.14
+	var foot_shape := BoxShape3D.new()
+	foot_shape.size = Vector3(0.42, 0.10, 0.42)
 	foot_collision.shape = foot_shape
-	foot_collision.position.y = 0.07
+	# The bottom face is exactly level with the player's origin/feet.
+	foot_collision.position.y = 0.05
 	add_child(foot_collision)
 
 func _update_body_hitbox(delta: float, immediate: bool = false) -> void:
@@ -176,6 +179,11 @@ func _physics_process(delta: float) -> void:
 
 	move_and_slide()
 
+	# Keep the feet exactly on nearby walkable surfaces. This supplements
+	# CharacterBody3D floor snapping and prevents a visible floating gap.
+	if not (_left_contact or _right_contact) and velocity.y <= 0.0:
+		_correct_ground_height()
+
 	# Re-sweep after the player moves. This keeps both followers synchronized
 	# with the new controller positions without carrying them with the player.
 	left_target = _get_hand_target(left_hand)
@@ -187,6 +195,27 @@ func _physics_process(delta: float) -> void:
 
 	if global_position.y < -12.0:
 		_respawn()
+
+func _correct_ground_height() -> void:
+	var space := get_world_3d().direct_space_state
+	var feet := global_position
+	var ray_start := feet + Vector3.UP * ground_probe_up
+	var ray_end := feet - Vector3.UP * ground_probe_down
+	var query := PhysicsRayQueryParameters3D.create(ray_start, ray_end, 1, [get_rid()])
+	query.collide_with_areas = false
+	var hit := space.intersect_ray(query)
+	if hit.is_empty():
+		return
+
+	var surface_normal: Vector3 = hit.get("normal", Vector3.UP)
+	if surface_normal.dot(Vector3.UP) < 0.65:
+		return
+
+	var surface_y: float = hit.position.y
+	var foot_gap := global_position.y - surface_y
+	if foot_gap >= -0.025 and foot_gap <= ground_snap_tolerance:
+		global_position.y = surface_y
+		velocity.y = 0.0
 
 func _get_hand_target(tracker: XRController3D) -> Vector3:
 	if not is_instance_valid(tracker):
