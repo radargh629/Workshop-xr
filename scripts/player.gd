@@ -1,215 +1,207 @@
 extends CharacterBody3D
 
-# Hand-driven locomotion with kinematic hand colliders.
-# When a hand touches the top of a surface, it plants at that world position.
-# Moving the tracked controller then moves the player around the planted hand,
-# rather than allowing the hand collider to slide sideways across the floor.
+# Gorilla Tag-style arm locomotion adapted for this Godot/OpenXR project.
+# The hand followers live in world space (not under the moving player), sweep
+# toward the tracked controllers, and push the player by the blocked distance.
 
 @export var gravity: float = 9.81
-@export var maximum_speed: float = 10.5
-@export var terminal_velocity: float = 24.0
-@export var hand_collision_radius: float = 0.12
-@export var maximum_hand_push_speed: float = 12.0
-@export var hand_contact_epsilon: float = 0.003
-@export var ground_hand_release_distance: float = 0.20
-@export var ground_hand_normal_threshold: float = 0.65
-@export var air_drag: float = 0.985
-@export var ground_drag: float = 0.90
+@export var drag: float = 1.0
+@export var jump_multiplier: float = 1.2
+@export var max_jump_speed: float = 7.0
+@export var velocity_limit: float = 0.4
+@export var velocity_history_size: int = 8
+@export var max_arm_reach: float = 1.65
+@export var hand_radius: float = 0.095
+@export var hand_tracking_offset: Vector3 = Vector3(0.0, 0.0, 0.05)
+@export var stick_force: float = 2.0
+@export var body_friction: float = 0.6
 
 @onready var left_hand: XRController3D = $XROrigin3D/LeftHand
 @onready var right_hand: XRController3D = $XROrigin3D/RightHand
 
-var _left_hand_body: CharacterBody3D
-var _right_hand_body: CharacterBody3D
+var _left_follower: CharacterBody3D
+var _right_follower: CharacterBody3D
+var _left_contact := false
+var _right_contact := false
+var _was_hand_moving := false
+var _velocity_history: Array[Vector3] = []
+var _velocity_index := 0
+var _velocity_average := Vector3.ZERO
+var _previous_player_position := Vector3.ZERO
+var _left_tracking_ready := false
+var _right_tracking_ready := false
 
 func _ready() -> void:
-    floor_snap_length = 0.22
-    floor_stop_on_slope = true
-    safe_margin = 0.005
+	floor_snap_length = 0.18
+	floor_stop_on_slope = true
+	safe_margin = 0.005
+	motion_mode = CharacterBody3D.MOTION_MODE_GROUNDED
 
-    # These collision bodies are children of the player so they follow the
-    # tracked XR origin when the player moves, but collide only with world layer 1.
-    _left_hand_body = _create_hand_body("LeftHandCollider", left_hand, Color(0.12, 0.85, 1.0), Color(0.05, 0.42, 0.65))
-    _right_hand_body = _create_hand_body("RightHandCollider", right_hand, Color(1.0, 0.55, 0.15), Color(0.65, 0.22, 0.04))
+	_left_follower = _create_hand_follower("LeftHandFollower", Color(0.12, 0.82, 1.0))
+	_right_follower = _create_hand_follower("RightHandFollower", Color(1.0, 0.48, 0.12))
+
+	for i in range(maxi(velocity_history_size, 1)):
+		_velocity_history.append(Vector3.ZERO)
+	_previous_player_position = global_position
+
+func _create_hand_follower(follower_name: String, hand_color: Color) -> CharacterBody3D:
+	var follower := CharacterBody3D.new()
+	follower.name = follower_name
+	follower.collision_layer = 4
+	follower.collision_mask = 1
+	follower.motion_mode = CharacterBody3D.MOTION_MODE_FLOATING
+	follower.safe_margin = 0.001
+	follower.max_slides = 4
+
+	var collision := CollisionShape3D.new()
+	collision.name = "HandHitbox"
+	var shape := SphereShape3D.new()
+	shape.radius = hand_radius
+	collision.shape = shape
+	follower.add_child(collision)
+
+	# The rendered sphere and collision sphere deliberately use the exact same
+	# radius and center, so the visible hand shows the real contact volume.
+	var visual := MeshInstance3D.new()
+	visual.name = "HandVisual"
+	var mesh := SphereMesh.new()
+	mesh.radius = hand_radius
+	mesh.height = hand_radius * 2.0
+	mesh.radial_segments = 20
+	mesh.rings = 10
+	visual.mesh = mesh
+	var material := StandardMaterial3D.new()
+	material.albedo_color = hand_color
+	material.roughness = 0.35
+	material.emission_enabled = true
+	material.emission = hand_color * 0.35
+	material.emission_energy_multiplier = 0.8
+	visual.material_override = material
+	follower.add_child(visual)
+
+	# Followers are siblings of Player, not children. Their world positions
+	# therefore stay planted while the player moves away from a contact.
+	get_tree().current_scene.add_child(follower)
+	return follower
 
 func _physics_process(delta: float) -> void:
-    if delta <= 0.0:
-        return
+	if delta <= 0.0:
+		return
 
-    # Move the physical hands toward their tracked poses. A planted hand pushes
-    # the player in the opposite direction when its controller is moved.
-    var left_push := _move_hand_toward_tracking(_left_hand_body, left_hand, delta)
-    var right_push := _move_hand_toward_tracking(_right_hand_body, right_hand, delta)
+	var left_target := _get_hand_target(left_hand)
+	var right_target := _get_hand_target(right_hand)
 
-    var push_count := 0
-    var push_displacement := Vector3.ZERO
+	_left_contact = _move_follower(_left_follower, left_hand, left_target, true, delta, true)
+	_right_contact = _move_follower(_right_follower, right_hand, right_target, true, delta, false)
 
-    if left_push.length() > hand_contact_epsilon:
-        push_displacement += left_push
-        push_count += 1
+	var left_offset := Vector3.ZERO
+	var right_offset := Vector3.ZERO
+	if _left_contact:
+		left_offset = (_left_follower.global_position - left_target).limit_length(max_arm_reach)
+	if _right_contact:
+		right_offset = (_right_follower.global_position - right_target).limit_length(max_arm_reach)
 
-    if right_push.length() > hand_contact_epsilon:
-        push_displacement += right_push
-        push_count += 1
+	var movement := Vector3.ZERO
+	if _left_contact and _right_contact:
+		movement = (left_offset + right_offset) * 0.5
+	elif _left_contact:
+		movement = left_offset
+	elif _right_contact:
+		movement = right_offset
 
-    var was_on_floor := is_on_floor()
+	if _left_contact or _right_contact:
+		velocity = movement / delta
+		_was_hand_moving = true
+	elif _was_hand_moving:
+		# Preserve the average player velocity when the final hand releases.
+		if _velocity_average.length() > velocity_limit:
+			velocity = _velocity_average * jump_multiplier
+			velocity = velocity.limit_length(max_jump_speed)
+		else:
+			velocity = Vector3.ZERO
+		_was_hand_moving = false
 
-    if push_count > 0:
-        # Average two simultaneous hand contacts so two planted hands do not
-        # double the player's speed.
-        push_displacement /= float(push_count)
-        var hand_velocity := (push_displacement / delta).limit_length(maximum_hand_push_speed)
+	if is_on_floor() and not (_left_contact or _right_contact):
+		velocity.x *= maxf(0.0, 1.0 - body_friction * delta)
+		velocity.z *= maxf(0.0, 1.0 - body_friction * delta)
+	else:
+		velocity += Vector3.DOWN * gravity * delta
 
-        velocity.x = hand_velocity.x
-        velocity.z = hand_velocity.z
+	move_and_slide()
 
-        # Vertical hand movement lets the player push off the floor and climb.
-        if absf(hand_velocity.y) > 0.04:
-            velocity.y = hand_velocity.y
-    else:
-        # Preserve some momentum after releasing a hand, with stronger friction
-        # on the ground than in the air.
-        var drag := ground_drag if was_on_floor else air_drag
-        var drag_factor := pow(drag, delta * 90.0)
-        velocity.x *= drag_factor
-        velocity.z *= drag_factor
+	# Re-sweep after the player moves. This keeps both followers synchronized
+	# with the new controller positions without carrying them with the player.
+	left_target = _get_hand_target(left_hand)
+	right_target = _get_hand_target(right_hand)
+	_move_follower(_left_follower, left_hand, left_target, false, delta, true)
+	_move_follower(_right_follower, right_hand, right_target, false, delta, false)
 
-    # Apply gravity every airborne physics tick.
-    if was_on_floor and velocity.y < 0.0:
-        velocity.y = 0.0
-    else:
-        velocity.y = maxf(velocity.y - gravity * delta, -terminal_velocity)
+	_store_velocity(delta)
 
-    var horizontal := Vector2(velocity.x, velocity.z).limit_length(maximum_speed)
-    velocity.x = horizontal.x
-    velocity.z = horizontal.y
+	if global_position.y < -12.0:
+		_respawn()
 
-    move_and_slide()
+func _get_hand_target(tracker: XRController3D) -> Vector3:
+	if not is_instance_valid(tracker):
+		return global_position
+	return tracker.global_transform * hand_tracking_offset
 
-    if global_position.y < -12.0:
-        _respawn()
+func _move_follower(follower: CharacterBody3D, tracker: XRController3D, target: Vector3, apply_stick_force: bool, delta: float, is_left: bool) -> bool:
+	if not is_instance_valid(follower) or not is_instance_valid(tracker):
+		return false
 
-func _create_hand_body(body_name: String, tracker: XRController3D, hand_color: Color, glow_color: Color) -> CharacterBody3D:
-    var hand_body := CharacterBody3D.new()
-    hand_body.name = body_name
-    hand_body.collision_layer = 4
-    hand_body.collision_mask = 1
-    hand_body.motion_mode = CharacterBody3D.MOTION_MODE_FLOATING
-    hand_body.safe_margin = 0.001
-    hand_body.max_slides = 6
+	if not tracker.get_is_active() or not tracker.get_has_tracking_data():
+		follower.visible = false
+		if is_left:
+			_left_tracking_ready = false
+		else:
+			_right_tracking_ready = false
+		return false
 
-    var collision := CollisionShape3D.new()
-    collision.name = "HandCollision"
-    var sphere_shape := SphereShape3D.new()
-    sphere_shape.radius = hand_collision_radius
-    collision.shape = sphere_shape
-    hand_body.add_child(collision)
+	follower.visible = true
+	var tracking_ready := _left_tracking_ready if is_left else _right_tracking_ready
+	if not tracking_ready:
+		follower.global_position = target
+		if is_left:
+			_left_tracking_ready = true
+		else:
+			_right_tracking_ready = true
+		return false
 
-    var visual := MeshInstance3D.new()
-    visual.name = "HandVisual"
-    var sphere_mesh := SphereMesh.new()
-    sphere_mesh.radius = hand_collision_radius * 0.88
-    sphere_mesh.height = hand_collision_radius * 1.76
-    sphere_mesh.radial_segments = 16
-    sphere_mesh.rings = 8
-    visual.mesh = sphere_mesh
+	var motion := target - follower.global_position
+	if apply_stick_force:
+		var safe_delta := clampf(delta, 0.0005, 0.05)
+		motion += Vector3.DOWN * stick_force * gravity * safe_delta * safe_delta
 
-    var material := StandardMaterial3D.new()
-    material.albedo_color = hand_color
-    material.roughness = 0.32
-    material.metallic = 0.05
-    material.emission_enabled = true
-    material.emission = glow_color
-    material.emission_energy_multiplier = 1.2
-    visual.material_override = material
-    hand_body.add_child(visual)
+	if motion.length_squared() < 0.00000001:
+		return false
 
-    hand_body.set_meta("ground_anchored", false)
-    add_child(hand_body)
-    hand_body.global_position = tracker.global_position
-    return hand_body
+	var collision := follower.move_and_collide(motion, false, 0.001, true)
+	return collision != null
 
-func _move_hand_toward_tracking(hand_body: CharacterBody3D, tracker: XRController3D, delta: float) -> Vector3:
-    if not is_instance_valid(hand_body) or not is_instance_valid(tracker):
-        return Vector3.ZERO
-
-    # Controllers can be created before the Quest runtime starts tracking them.
-    # Clear any old anchor while tracking is unavailable.
-    if not tracker.get_is_active() or not tracker.get_has_tracking_data():
-        hand_body.visible = false
-        hand_body.velocity = Vector3.ZERO
-        hand_body.set_meta("tracking_ready", false)
-        hand_body.set_meta("ground_anchored", false)
-        return Vector3.ZERO
-
-    hand_body.visible = true
-    if not bool(hand_body.get_meta("tracking_ready", false)):
-        hand_body.global_position = tracker.global_position
-        hand_body.set_meta("tracking_ready", true)
-        hand_body.set_meta("ground_anchored", false)
-        return Vector3.ZERO
-
-    var target_position := tracker.global_position
-
-    # A planted hand stays at its original world-space contact point. Since the
-    # hand collider is parented to the player, restore that world position after
-    # player movement each physics tick. The remaining controller offset becomes
-    # locomotion instead of making the hand skate across the surface.
-    if bool(hand_body.get_meta("ground_anchored", false)):
-        var anchor_position: Vector3 = hand_body.get_meta("ground_anchor_position", hand_body.global_position)
-        var anchor_normal: Vector3 = hand_body.get_meta("ground_anchor_normal", Vector3.UP)
-        hand_body.global_position = anchor_position
-
-        var offset_from_anchor := target_position - anchor_position
-        var distance_away_from_surface := offset_from_anchor.dot(anchor_normal)
-
-        # Lift the hand far enough away from the surface to release it.
-        if distance_away_from_surface <= ground_hand_release_distance:
-            # Moving away from the surface should not pull the player toward it.
-            # Pressing into it and moving sideways still pushes the player away.
-            var outward_motion := maxf(distance_away_from_surface, 0.0)
-            var blocked_motion := offset_from_anchor - anchor_normal * outward_motion
-            if blocked_motion.length() <= hand_contact_epsilon:
-                return Vector3.ZERO
-            return -blocked_motion
-
-        hand_body.set_meta("ground_anchored", false)
-
-    var start_position := hand_body.global_position
-    var requested_motion := target_position - start_position
-
-    if requested_motion.length_squared() <= 0.0000001:
-        hand_body.velocity = Vector3.ZERO
-        return Vector3.ZERO
-
-    # Sweep the hand sphere toward the controller and inspect the contacts.
-    hand_body.velocity = requested_motion / delta
-    hand_body.move_and_slide()
-    hand_body.velocity = Vector3.ZERO
-
-    # Plant only on upward-facing surfaces (the ground, platforms, and the tops
-    # of climbable objects). Vertical walls remain free to slide along.
-    for collision_index in range(hand_body.get_slide_collision_count()):
-        var collision := hand_body.get_slide_collision(collision_index)
-        var surface_normal := collision.get_normal()
-        if surface_normal.dot(Vector3.UP) >= ground_hand_normal_threshold:
-            hand_body.set_meta("ground_anchored", true)
-            hand_body.set_meta("ground_anchor_position", hand_body.global_position)
-            hand_body.set_meta("ground_anchor_normal", surface_normal.normalized())
-            break
-
-    var blocked_motion := target_position - hand_body.global_position
-    if blocked_motion.length() <= hand_contact_epsilon:
-        return Vector3.ZERO
-
-    return -blocked_motion
+func _store_velocity(delta: float) -> void:
+	if _velocity_history.is_empty():
+		return
+	var safe_delta := maxf(delta, 0.0005)
+	var current_velocity := (global_position - _previous_player_position) / safe_delta
+	var oldest_velocity := _velocity_history[_velocity_index]
+	_velocity_average += (current_velocity - oldest_velocity) / float(_velocity_history.size())
+	_velocity_history[_velocity_index] = current_velocity
+	_velocity_index = (_velocity_index + 1) % _velocity_history.size()
+	_previous_player_position = global_position
 
 func _respawn() -> void:
-    global_position = Vector3(0.0, 0.0, 2.7)
-    velocity = Vector3.ZERO
-    if is_instance_valid(_left_hand_body):
-        _left_hand_body.set_meta("ground_anchored", false)
-        _left_hand_body.global_position = left_hand.global_position
-    if is_instance_valid(_right_hand_body):
-        _right_hand_body.set_meta("ground_anchored", false)
-        _right_hand_body.global_position = right_hand.global_position
+	global_position = Vector3(0.0, 0.0, 2.7)
+	velocity = Vector3.ZERO
+	_velocity_average = Vector3.ZERO
+	_velocity_history.fill(Vector3.ZERO)
+	_previous_player_position = global_position
+	_was_hand_moving = false
+	_left_contact = false
+	_right_contact = false
+	_left_tracking_ready = false
+	_right_tracking_ready = false
+	if is_instance_valid(_left_follower):
+		_left_follower.global_position = _get_hand_target(left_hand)
+	if is_instance_valid(_right_follower):
+		_right_follower.global_position = _get_hand_target(right_hand)
