@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           chmod +x "$GODOT_BIN"
-          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --install-android-build-template
+          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --install-android-build-template --quit
           "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --quit
 
       - name: Export Quest APK
