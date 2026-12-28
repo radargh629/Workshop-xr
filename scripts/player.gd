@@ -15,9 +15,14 @@ extends CharacterBody3D
 @export var hand_tracking_offset: Vector3 = Vector3(0.0, 0.0, 0.05)
 @export var stick_force: float = 2.0
 @export var body_friction: float = 0.6
+@export var spawn_position: Vector3 = Vector3(0.0, 0.0, 5.2)
+@export var minimum_body_height: float = 0.95
+@export var maximum_body_height: float = 1.9
 
 @onready var left_hand: XRController3D = $XROrigin3D/LeftHand
 @onready var right_hand: XRController3D = $XROrigin3D/RightHand
+@onready var head_camera: XRCamera3D = $XROrigin3D/XRCamera3D
+@onready var body_collision: CollisionShape3D = $BodyCollision
 
 var _left_follower: CharacterBody3D
 var _right_follower: CharacterBody3D
@@ -30,9 +35,19 @@ var _velocity_average := Vector3.ZERO
 var _previous_player_position := Vector3.ZERO
 var _left_tracking_ready := false
 var _right_tracking_ready := false
+var _body_capsule: CapsuleShape3D
 
 func _ready() -> void:
-	floor_snap_length = 0.18
+	# Spawn on the actual ground, just beyond the raised starting deck.
+	# The deck remains climbable, but it no longer lifts the player's starting body.
+	global_position = spawn_position
+
+	if body_collision.shape is CapsuleShape3D:
+		_body_capsule = body_collision.shape as CapsuleShape3D
+	_update_body_hitbox(0.016, true)
+	_create_grounding_foot_hitbox()
+
+	floor_snap_length = 0.35
 	floor_stop_on_slope = true
 	safe_margin = 0.005
 	motion_mode = CharacterBody3D.MOTION_MODE_GROUNDED
@@ -43,6 +58,36 @@ func _ready() -> void:
 	for i in range(maxi(velocity_history_size, 1)):
 		_velocity_history.append(Vector3.ZERO)
 	_previous_player_position = global_position
+
+func _create_grounding_foot_hitbox() -> void:
+	# A short, flat-bottomed foot collider gives the player a dependable
+	# floor contact instead of relying only on the rounded bottom of the torso.
+	var foot_collision := CollisionShape3D.new()
+	foot_collision.name = "GroundingFootHitbox"
+	var foot_shape := CylinderShape3D.new()
+	foot_shape.radius = 0.22
+	foot_shape.height = 0.14
+	foot_collision.shape = foot_shape
+	foot_collision.position.y = 0.07
+	add_child(foot_collision)
+
+func _update_body_hitbox(delta: float, immediate: bool = false) -> void:
+	if not is_instance_valid(head_camera) or _body_capsule == null:
+		return
+
+	# Keep the torso collider's bottom at the player's feet while its top
+	# follows the tracked headset height. This lets crouching lower the body
+	# and prevents the collider from floating above or extending far below it.
+	var tracked_head_height := head_camera.position.y
+	if tracked_head_height < 0.35:
+		# OpenXR may not have supplied its first tracked pose during _ready.
+		tracked_head_height = 1.55
+
+	var target_height := clampf(tracked_head_height - 0.10, minimum_body_height, maximum_body_height)
+	target_height = maxf(target_height, _body_capsule.radius * 2.0)
+	var blend := 1.0 if immediate else clampf(delta * 12.0, 0.0, 1.0)
+	_body_capsule.height = lerpf(_body_capsule.height, target_height, blend)
+	body_collision.position.y = _body_capsule.height * 0.5
 
 func _create_hand_follower(follower_name: String, hand_color: Color) -> CharacterBody3D:
 	var follower := CharacterBody3D.new()
@@ -87,6 +132,8 @@ func _create_hand_follower(follower_name: String, hand_color: Color) -> Characte
 func _physics_process(delta: float) -> void:
 	if delta <= 0.0:
 		return
+
+	_update_body_hitbox(delta)
 
 	var left_target := _get_hand_target(left_hand)
 	var right_target := _get_hand_target(right_hand)
@@ -191,7 +238,7 @@ func _store_velocity(delta: float) -> void:
 	_previous_player_position = global_position
 
 func _respawn() -> void:
-	global_position = Vector3(0.0, 0.0, 2.7)
+	global_position = spawn_position
 	velocity = Vector3.ZERO
 	_velocity_average = Vector3.ZERO
 	_velocity_history.fill(Vector3.ZERO)
