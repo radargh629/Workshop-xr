@@ -13,6 +13,8 @@ extends CharacterBody3D
 @export var max_arm_reach: float = 1.65
 @export var hand_radius: float = 0.095
 @export var hand_tracking_offset: Vector3 = Vector3(0.0, 0.0, 0.05)
+@export_range(1.0, 3.0, 0.1) var downward_hand_reach_multiplier: float = 2.2
+@export var shoulder_height_below_head: float = 0.24
 @export var stick_force: float = 2.0
 @export var body_friction: float = 0.6
 @export var ground_snap_tolerance: float = 0.18
@@ -220,7 +222,31 @@ func _correct_ground_height() -> void:
 func _get_hand_target(tracker: XRController3D) -> Vector3:
 	if not is_instance_valid(tracker):
 		return global_position
-	return tracker.global_transform * hand_tracking_offset
+
+	var target: Vector3 = tracker.global_transform * hand_tracking_offset
+	if not is_instance_valid(head_camera):
+		return target
+
+	# Standing players naturally hold their hands well above the floor.
+	# Extend only the downward part of the virtual arm so the hands can reach
+	# the ground without moving the headset, player body, or floor itself.
+	var shoulder_y := head_camera.global_position.y - shoulder_height_below_head
+	if target.y < shoulder_y:
+		target.y = shoulder_y + (target.y - shoulder_y) * downward_hand_reach_multiplier
+
+	# Keep the virtual hand above the nearest world surface so the visible
+	# hand sphere and its collider meet the floor instead of being placed
+	# underneath it by the reach extension.
+	var ray_start := Vector3(target.x, shoulder_y, target.z)
+	var ray_end := Vector3(target.x, target.y - 1.0, target.z)
+	var query := PhysicsRayQueryParameters3D.create(ray_start, ray_end, 1, [get_rid()])
+	query.collide_with_areas = false
+	var hit := get_world_3d().direct_space_state.intersect_ray(query)
+	if not hit.is_empty():
+		var surface_y: float = hit.position.y
+		target.y = maxf(target.y, surface_y + hand_radius)
+
+	return target
 
 func _move_follower(follower: CharacterBody3D, tracker: XRController3D, target: Vector3, apply_stick_force: bool, delta: float, is_left: bool) -> bool:
 	if not is_instance_valid(follower) or not is_instance_valid(tracker):
