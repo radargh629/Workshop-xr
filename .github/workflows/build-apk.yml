@@ -92,7 +92,7 @@ jobs:
           mkdir -p addons
           rm -rf addons/godotopenxrvendors
           cp -a "$ADDON_DIR" addons/godotopenxrvendors
-          test -f addons/godotopenxrvendors/godotopenxrvendors.gdextension
+          test -f addons/godotopenxrvendors/plugin.gdextension
 
       - name: Install Android build template and scan project
         shell: bash
