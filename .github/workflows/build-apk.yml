@@ -93,6 +93,16 @@ jobs:
           rm -rf addons/godotopenxrvendors
           cp -a "$ADDON_DIR" addons/godotopenxrvendors
           test -f addons/godotopenxrvendors/plugin.gdextension
+          # The build runs on Linux but only needs the addon's Android AAR.
+          # Strip host Linux library mappings so headless CI does not load the
+          # desktop GDExtension binary; Android library mappings remain intact.
+          python3 - <<'PY'
+          from pathlib import Path
+          config = Path("addons/godotopenxrvendors/plugin.gdextension")
+          lines = config.read_text().splitlines()
+          lines = [line for line in lines if not line.startswith("linux.")]
+          config.write_text("\n".join(lines) + "\n")
+          PY
 
       - name: Install Android build template and scan project
         shell: bash
