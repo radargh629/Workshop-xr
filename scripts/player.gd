@@ -133,6 +133,21 @@ func _move_hand_toward_tracking(hand_body: CharacterBody3D, tracker: XRControlle
     if not is_instance_valid(hand_body) or not is_instance_valid(tracker):
         return Vector3.ZERO
 
+    # Controllers can be created before the Quest runtime starts tracking them.
+    # Hide the collider while tracking is unavailable, then snap it to the first
+    # valid pose so startup/tracking recovery never launches the player.
+    if not tracker.get_is_active() or not tracker.get_has_tracking_data():
+        hand_body.visible = false
+        hand_body.velocity = Vector3.ZERO
+        hand_body.set_meta("tracking_ready", false)
+        return Vector3.ZERO
+
+    hand_body.visible = true
+    if not bool(hand_body.get_meta("tracking_ready", false)):
+        hand_body.global_position = tracker.global_position
+        hand_body.set_meta("tracking_ready", true)
+        return Vector3.ZERO
+
     var target_position := tracker.global_position
     var start_position := hand_body.global_position
     var requested_motion := target_position - start_position
