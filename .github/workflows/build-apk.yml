@@ -75,8 +75,32 @@ jobs:
             -dname "CN=Android Debug,O=Android,C=US" \
             -keyalg RSA -keysize 2048 -validity 10000
 
-      - name: Prepare Godot editor binary
-        run: chmod +x "$GODOT_BIN"
+      - name: Install Meta OpenXR vendor addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 \
+            "https://github.com/GodotVR/godot_openxr_vendors/releases/download/5.2.1-stable/godotopenxrvendorsaddon.zip" \
+            -o /tmp/godot-openxr-vendors.zip
+          mkdir -p /tmp/godot-openxr-vendors
+          unzip -q /tmp/godot-openxr-vendors.zip -d /tmp/godot-openxr-vendors
+          ADDON_DIR="$(find /tmp/godot-openxr-vendors -type d -path '*/addons/godotopenxrvendors' -print -quit)"
+          if [ -z "$ADDON_DIR" ]; then
+            ADDON_DIR="$(find /tmp/godot-openxr-vendors -type d -name 'godotopenxrvendors' -print -quit)"
+          fi
+          test -n "$ADDON_DIR"
+          mkdir -p addons
+          rm -rf addons/godotopenxrvendors
+          cp -a "$ADDON_DIR" addons/godotopenxrvendors
+          test -f addons/godotopenxrvendors/godotopenxrvendors.gdextension
+
+      - name: Install Android build template and scan project
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x "$GODOT_BIN"
+          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --install-android-build-template --quit
+          "$GODOT_BIN" --headless --editor --path "$GITHUB_WORKSPACE" --quit
 
       - name: Export Quest APK
         shell: bash
