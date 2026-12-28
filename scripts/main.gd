@@ -11,13 +11,22 @@ func _ready() -> void:
     _build_trees()
     _build_tutorial_board()
     _create_player()
+    _setup_xr()
 
+func _setup_xr() -> void:
     var openxr: XRInterface = XRServer.find_interface("OpenXR")
-    if openxr and openxr.is_initialized():
-        get_viewport().use_xr = true
-        print("Canopy Climb VR: OpenXR ready.")
-    else:
-        print("Canopy Climb VR: OpenXR is not active. Launch the Quest APK on a headset.")
+    if openxr == null:
+        push_error("Canopy Climb VR: OpenXR interface is missing from this build.")
+        return
+
+    if not openxr.is_initialized():
+        print("Canopy Climb VR: Initializing OpenXR...")
+        if not openxr.initialize():
+            push_error("Canopy Climb VR: OpenXR initialization failed. Check headset runtime and Android XR loader.")
+            return
+
+    get_viewport().use_xr = true
+    print("Canopy Climb VR: OpenXR initialized; immersive rendering enabled.")
 
 func _material(color: Color, roughness: float = 0.85, metallic: float = 0.0, emission: Color = Color.BLACK) -> StandardMaterial3D:
     var material := StandardMaterial3D.new()
